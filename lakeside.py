@@ -5,11 +5,15 @@ import time
 import tkinter as tk
 import winsound
 from bisect import bisect_right
+from functools import cache
 from pathlib import Path
 from tkinter import messagebox
 
 import numpy as np
 from PIL import Image, ImageChops, ImageTk
+
+from seed_scene import DURATION as SEED_DURATION
+from seed_scene import SeedStory
 
 
 ASSETS = Path(__file__).resolve().parent / "assets"
@@ -22,7 +26,11 @@ SCENES = {
     "lake": "Hồ qua ba mùa",
     "room": "Phòng đêm Giáng sinh",
     "santa": "Xe trượt tuyết đêm Noel",
+    "seed": "Hạt giống",
 }
+MENU_TILES = (246, 174)
+MENU_CARDS = ((30, 138), (296, 138), (30, 374), (296, 374))
+CARD_WIDTH, CARD_HEIGHT = 250, 212
 LIGHT_TIMES = (0, 1.5, 3.5, 5.4, 6.3, 8, 9.4, 10.5, 11.6, 12.8, 13.4, 14.2,
                16.8, 18.2, 19.3, 19.8, 20.3, 20.7, LOOP)
 LIGHT_ENERGY = (.54, .68, .73, 1, .87, .54, .34, .39, .60, .48, .24, .05,
@@ -37,6 +45,22 @@ def smooth(value):
 def progress(t, start, end):
     value = min(1, max(0, (t - start) / (end - start)))
     return value * value * (3 - 2 * value)
+
+
+@cache
+def dot_mask():
+    py, px = np.indices((HEIGHT, WIDTH), dtype=np.float32)
+    pitch = 64 / 15
+    dx = (px + .5) % pitch - pitch / 2
+    dy = (py + .5) % pitch - pitch / 2
+    radius = np.hypot(dx, dy)
+    profile = (1.0, 1.0, 1.0, 1.0, .99, .965, .90, .82, .72, .55, .45, .41)
+    dots = np.interp(radius, np.arange(len(profile)) / 4 + .125, profile)
+    return Image.fromarray((dots * 255).astype(np.uint8)).convert("RGB")
+
+
+def render_dots(cells):
+    return ImageChops.multiply(cells.resize((WIDTH, HEIGHT), Image.Resampling.NEAREST), dot_mask())
 
 
 class Lake:
@@ -91,15 +115,6 @@ class Lake:
         ))
         self.leaves = (birth, origin_x, origin_y, target_y, duration, rest, wind, size, spin, colors)
         self.snow = rng.random((6, 82), dtype=np.float32)
-
-        py, px = np.indices((HEIGHT, WIDTH), dtype=np.float32)
-        dot = 64 / 15
-        dx = (px + 0.5) % dot - dot / 2
-        dy = (py + 0.5) % dot - dot / 2
-        radius = np.hypot(dx, dy)
-        profile = (1.0, 1.0, 1.0, 1.0, 0.99, 0.965, 0.90, 0.82, 0.72, 0.55, 0.45, 0.41)
-        dots = np.interp(radius, np.arange(len(profile)) / 4 + 0.125, profile)
-        self.dots = Image.fromarray((dots * 255).astype(np.uint8)).convert("RGB")
 
     def background(self, t):
         index = bisect_right(self.times, t) - 1
@@ -233,7 +248,7 @@ class Lake:
         angle = self.swing(scene, t, frost)
         leaves, flakes = self.weather(scene, t, cold)
         cells = Image.fromarray(np.clip(scene, 0, 255).astype(np.uint8))
-        image = ImageChops.multiply(cells.resize((WIDTH, HEIGHT), Image.Resampling.NEAREST), self.dots)
+        image = render_dots(cells)
         if 6.03 <= t < 13.25:
             season = "autumn"
         elif 13.25 <= t < 20.21:
@@ -297,18 +312,32 @@ class ChristmasScene:
         return picture, status
 
 
+class SeedScene:
+    duration = SEED_DURATION
+    credit_y, stats_y = 644, 664
+    hud_color = clock_color = "#f0f1d6"
+
+    def __init__(self):
+        self.story = SeedStory()
+
+    def frame(self, t):
+        return render_dots(self.story.frame(t)), self.story.status(t)
+
+
 def load_scene(key):
-    return Lake() if key == "lake" else ChristmasScene(key)
+    if key == "lake":
+        return Lake()
+    if key == "seed":
+        return SeedScene()
+    return ChristmasScene(key)
 
 
 class Window:
-    def __init__(self, root, scene, key, benchmark=0, benchmark_log=None, back=None):
+    def __init__(self, root, scene, key, benchmark=0, back=None):
         self.root, self.scene = root, scene
         self.key, self.back = key, back
         self.benchmark = benchmark
-        self.benchmark_log = benchmark_log
-        self.start = time.perf_counter()
-        self.deadline = self.start
+        self.benchmark_result = None
         self.frames = 0
         self.fullscreen = self.muted = False
         self.viewport = None
@@ -331,8 +360,12 @@ class Window:
             "<F11>": root.bind("<F11>", self.toggle_fullscreen),
             "<m>": root.bind("<m>", self.toggle_sound),
         }
+        self.canvas.focus_set()
+        root.update_idletasks()
         if not benchmark:
             self.play_sound()
+        self.start = time.perf_counter()
+        self.deadline = self.start
         self.draw()
 
     def label(self, anchor, color=None):
@@ -416,12 +449,8 @@ class Window:
 
         self.frames += 1
         if self.benchmark and elapsed >= self.benchmark:
-            result = f"{(self.frames - 1) / elapsed:.2f} FPS ({self.frames} frames, {elapsed:.2f} s)"
-            if self.benchmark_log:
-                self.benchmark_log.write_text(result + "\n", encoding="utf-8")
-            else:
-                print(result)
-            self.root.destroy()
+            self.benchmark_result = f"{(self.frames - 1) / elapsed:.2f} FPS ({self.frames} frames, {elapsed:.2f} s)"
+            self.root.quit()
             return
         self.deadline += 1 / FPS
         now = time.perf_counter()
@@ -434,15 +463,14 @@ class Launcher:
     def __init__(self, root):
         self.root = root
         self.window = None
-        with Image.open(ASSETS / "menu.png") as thumbnails:
-            width, height = thumbnails.size
-            card_height = height // len(SCENES)
-            self.previews = {
-                key: ImageTk.PhotoImage(thumbnails.crop(
-                    (0, row * card_height, width, (row + 1) * card_height)
-                ), master=root)
-                for row, key in enumerate(SCENES)
-            }
+        self.selected = 0
+        tile_width, tile_height = MENU_TILES
+        with Image.open(ASSETS / "menu.png") as gallery:
+            self.background = gallery.crop((0, 0, WIDTH, HEIGHT))
+            self.previews = [
+                gallery.crop((0, HEIGHT + row * tile_height, tile_width, HEIGHT + (row + 1) * tile_height))
+                for row in range(len(SCENES))
+            ]
         self.show()
 
     def show(self):
@@ -450,29 +478,98 @@ class Launcher:
             self.window.stop()
             self.window = None
         root = self.root
-        bg, fg = "#111713", "#f6eddb"
         root.title("Lakeside")
-        root.configure(background=bg)
-        root.minsize(420, 438)
-        root.geometry("464x464")
-        self.escape_binding = root.bind("<Escape>", lambda _event: root.destroy())
-        self.menu = tk.Frame(root, bg=bg, padx=24, pady=18)
+        root.configure(background="#0b160e")
+        height = min(HEIGHT, root.winfo_screenheight() - 90)
+        root.minsize(320, 385)
+        root.geometry(f"{round(height * WIDTH / HEIGHT)}x{height}")
+        self.menu = tk.Canvas(root, background="#0b160e", highlightthickness=0, takefocus=True)
         self.menu.pack(fill=tk.BOTH, expand=True)
-        tk.Label(self.menu, text="Lakeside", bg=bg, fg=fg, font=("Georgia", 25, "bold")).pack(anchor="w")
-        tk.Label(self.menu, text="Chọn cảnh", bg=bg, fg="#b9c5b5", font=("Segoe UI", 11)).pack(anchor="w", pady=(2, 12))
-        for key, title in SCENES.items():
-            button = tk.Button(
-                self.menu, text="   " + title, image=self.previews[key], compound=tk.LEFT,
-                command=lambda key=key: self.select(key),
-                anchor="w", bg="#232e27", fg=fg, activebackground="#364b3b",
-                activeforeground=fg, font=("Segoe UI", 11, "bold"), relief=tk.FLAT,
-                highlightcolor="#e6be7b", highlightbackground=bg, highlightthickness=2,
-                padx=8, pady=5, cursor="hand2",
-            )
-            button.pack(fill=tk.X, pady=(0, 6))
-            button.bind("<Return>", lambda _event, button=button: button.invoke())
-        tk.Label(self.menu, text=f"{CREDIT}  ·  Esc để đổi cảnh", bg=bg,
-                 fg="#b9c5b5", font=("Segoe UI", 9)).pack(anchor="w", pady=(10, 0))
+        self.scale = 1.
+        self.left = self.top = 0
+        self.cards = []
+        self.menu.bind("<Configure>", self.layout_menu)
+        self.menu.bind("<Motion>", self.hover)
+        self.menu.bind("<ButtonRelease-1>", self.click)
+        keys = {"<Escape>": lambda _event: root.destroy(), "<Return>": self.open_selected}
+        for key, step in (("<Left>", -1), ("<Right>", 1), ("<Up>", -2), ("<Down>", 2),
+                          ("<Tab>", 1), ("<Shift-Tab>", -1)):
+            keys[key] = lambda _event, step=step: self.move(step)
+        self.menu_bindings = {key: root.bind(key, callback) for key, callback in keys.items()}
+        self.menu.focus_set()
+
+    def layout_menu(self, event):
+        self.scale = min(event.width / WIDTH, event.height / HEIGHT)
+        self.left = (event.width - WIDTH * self.scale) / 2
+        self.top = (event.height - HEIGHT * self.scale) / 2
+        canvas = self.menu
+        canvas.delete("all")
+        self.menu_photos = []
+        self.cards = []
+
+        def point(x, y):
+            return self.left + x * self.scale, self.top + y * self.scale
+
+        def photo(picture, x, y):
+            size = tuple(max(1, round(d * self.scale)) for d in picture.size)
+            image = picture if size == picture.size else picture.resize(size, Image.Resampling.BILINEAR)
+            thumb = ImageTk.PhotoImage(image, master=self.root)
+            self.menu_photos.append(thumb)
+            canvas.create_image(*point(x, y), anchor="nw", image=thumb)
+
+        def text(x, y, label, font_size, color, anchor="nw", bold=False):
+            font = ("Consolas", -max(7, round(font_size * self.scale)), "bold" if bold else "normal")
+            canvas.create_text(*point(x, y), anchor=anchor, text=label, font=font, fill=color)
+
+        photo(self.background, 0, 0)
+        text(30, 41, "Lakeside", 43, "#f2f1ce", bold=True)
+        text(33, 96, "Chọn cảnh", 16, "#bece9b")
+        for (x, y), title, preview in zip(MENU_CARDS, SCENES.values(), self.previews):
+            coords = (*point(x, y), *point(x + CARD_WIDTH, y + CARD_HEIGHT))
+            panel = canvas.create_rectangle(*coords, fill="#14271a")
+            photo(preview, x + 2, y + 2)
+            text(x + 11, y + 194, title, 15, "#edf1d2", anchor="w", bold=True)
+            border = canvas.create_rectangle(*coords, width=max(1, round(self.scale * 2)), fill="")
+            self.cards.append((panel, border))
+        canvas.create_line(*point(30, 625), *point(546, 625), fill="#546647")
+        text(30, 646, CREDIT, 12, "#d8e1bc", anchor="w")
+        text(546, 646, "Phím mũi tên · Enter để mở", 12, "#c2d0aa", anchor="e")
+        self.update_focus()
+
+    def update_focus(self):
+        for i, (panel, border) in enumerate(self.cards):
+            active = i == self.selected
+            self.menu.itemconfigure(panel, fill="#30442a" if active else "#14271a")
+            self.menu.itemconfigure(border, outline="#d8e59b" if active else "#536349")
+
+    def hit(self, event):
+        x, y = (event.x - self.left) / self.scale, (event.y - self.top) / self.scale
+        for index, (cx, cy) in enumerate(MENU_CARDS):
+            if cx <= x <= cx + CARD_WIDTH and cy <= y <= cy + CARD_HEIGHT:
+                return index
+        return None
+
+    def hover(self, event):
+        index = self.hit(event)
+        self.menu.configure(cursor="hand2" if index is not None else "")
+        if index is not None and index != self.selected:
+            self.selected = index
+            self.update_focus()
+
+    def click(self, event):
+        index = self.hit(event)
+        if index is not None:
+            self.selected = index
+            self.open_selected(event)
+
+    def move(self, step):
+        self.selected = (self.selected + step) % len(SCENES)
+        self.update_focus()
+        return "break"
+
+    def open_selected(self, _event):
+        self.select(tuple(SCENES)[self.selected])
+        return "break"
 
     def select(self, key):
         self.root.configure(cursor="watch")
@@ -484,7 +581,8 @@ class Launcher:
             return
         finally:
             self.root.configure(cursor="")
-        self.root.unbind("<Escape>", self.escape_binding)
+        for event, binding in self.menu_bindings.items():
+            self.root.unbind(event, binding)
         self.menu.destroy()
         self.window = Window(self.root, scene, key, back=self.show)
 
@@ -507,11 +605,18 @@ def main():
     timer.timeBeginPeriod(1)
     try:
         root = tk.Tk()
+        window = None
         if args.benchmark or args.scene:
-            Window(root, load_scene(key), key, args.benchmark, args.benchmark_log)
+            window = Window(root, load_scene(key), key, args.benchmark)
         else:
             Launcher(root)
         root.mainloop()
+        if window and window.benchmark_result:
+            if args.benchmark_log:
+                args.benchmark_log.write_text(window.benchmark_result + "\n", encoding="utf-8")
+            else:
+                print(window.benchmark_result)
+            root.destroy()
     finally:
         if not args.benchmark:
             winsound.PlaySound(None, 0)
