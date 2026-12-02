@@ -1,0 +1,379 @@
+import argparse
+import ctypes
+import math
+import time
+import tkinter as tk
+import winsound
+from bisect import bisect_right
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageChops, ImageTk
+
+
+ASSETS = Path(__file__).resolve().parent / "assets"
+WIDTH, HEIGHT = 576, 692
+COLS, ROWS = 135, 162
+FPS = 60
+LOOP = 21.0
+LIGHT_TIMES = (0, 1.5, 3.5, 5.4, 6.3, 8, 9.4, 10.5, 11.6, 12.8, 13.4, 14.2,
+               16.8, 18.2, 19.3, 19.8, 20.3, 20.7, LOOP)
+LIGHT_ENERGY = (.54, .68, .73, 1, .87, .54, .34, .39, .60, .48, .24, .05,
+                .10, .07, .07, .19, .31, .57, .54)
+
+
+def smooth(value):
+    value = np.clip(value, 0, 1)
+    return value * value * (3 - 2 * value)
+
+
+def progress(t, start, end):
+    value = min(1, max(0, (t - start) / (end - start)))
+    return value * value * (3 - 2 * value)
+
+
+class Lake:
+    def __init__(self):
+        with np.load(ASSETS / "seasonal-light.npz") as atlas:
+            self.times = atlas["times"].tolist()
+            self.plates = atlas["colors"].astype(np.float32)
+        self.changes = np.diff(self.plates, axis=0)
+
+        y, x = np.indices((ROWS, COLS), dtype=np.float32)
+        rng = np.random.default_rng(712)
+        self.water_rows = slice(82, 120)
+        wr = self.water_rows
+        by, bx = y[wr], x[wr]
+        sample = self.plates[3][wr]
+        shore = smooth((sample[:, :, 2] - sample[:, :, 1] * .79 + 5) / 18)
+        self.water = shore * smooth((118 - bx) / 4) * smooth((120 - by) / 3)
+        self.waves = by * 1.28 + bx * .075 + .85 * np.sin(bx * .135)
+
+        u, v, phase, speed = rng.random((4, 560), dtype=np.float32)
+        gx = np.rint(np.where(u < .68, 42 + (u / .68 - .5) * 49, (u - .68) / .32 * 116))
+        gy = np.rint(84 + v * 34)
+        self.glint_x, self.glint_y = gx, gy
+        self.glint_phase = phase * math.tau
+        self.glint_speed = 5 + (speed * 13).astype(int)
+        self.glint_water = self.water[gy.astype(int) - wr.start, gx.astype(int)]
+        self.glint_core = np.exp(-((gx - 43) / 24) ** 2 - ((gy - 100) / 17) ** 2)
+        self.two_cell_glint = speed > .92
+        self.winter_glint = speed > .79
+
+        birth = np.r_[
+            [.77, 1.42, 2.02, 2.63, 3.24, 3.89, 4.65, 5.90, 6.16],
+            rng.uniform(6.65, 8.70, 29), rng.uniform(8.68, 9.65, 16),
+            rng.uniform(9.85, 11.70, 40), rng.uniform(11.75, 12.61, 8),
+        ].astype(np.float32)
+        u, v, wind, tint, size, spin, depth = rng.random((7, len(birth)), dtype=np.float32)
+        origin_x = 4 + 110 * u
+        origin_y = 9 + 35 * v + 24 * (1 - u) * v
+        target_y = 94 + 58 * depth
+        duration = np.minimum((target_y - origin_y) / (18 + 14 * size), 14.25 - birth)
+        rest = np.minimum(.62 + .99 * depth, 14.72 - birth - duration)
+        green = birth < 6.45
+        colors = np.column_stack((
+            np.where(green, 130 + 66 * tint, 185 + 64 * tint),
+            np.where(green, 150 + 61 * tint, 96 + 106 * tint),
+            np.where(green, 37 + 34 * tint, 19 + 39 * tint),
+        ))
+        self.leaves = (birth, origin_x, origin_y, target_y, duration, rest, wind, size, spin, colors)
+        self.snow = rng.random((6, 82), dtype=np.float32)
+
+        py, px = np.indices((HEIGHT, WIDTH), dtype=np.float32)
+        dot = 64 / 15
+        dx = (px + 0.5) % dot - dot / 2
+        dy = (py + 0.5) % dot - dot / 2
+        radius = np.hypot(dx, dy)
+        profile = (1.0, 1.0, 1.0, 1.0, 0.99, 0.965, 0.90, 0.82, 0.72, 0.55, 0.45, 0.41)
+        dots = np.interp(radius, np.arange(len(profile)) / 4 + 0.125, profile)
+        self.dots = Image.fromarray((dots * 255).astype(np.uint8)).convert("RGB")
+
+    def background(self, t):
+        index = bisect_right(self.times, t) - 1
+        weight = (t - self.times[index]) / (self.times[index + 1] - self.times[index])
+        return self.plates[index] + self.changes[index] * weight
+
+    @staticmethod
+    def points(scene, x, y, color, opacity):
+        if not len(x):
+            return
+        ix, iy = np.floor(x).astype(int), np.floor(y).astype(int)
+        fx, fy = x - ix, y - iy
+        for dx, wx in ((0, 1 - fx), (1, fx)):
+            for dy, wy in ((0, 1 - fy), (1, fy)):
+                px, py = ix + dx, iy + dy
+                valid = (px >= 0) & (px < COLS) & (py >= 0) & (py < ROWS)
+                alpha = (opacity * wx * wy)[valid, None]
+                old = scene[py[valid], px[valid]]
+                pixel = color if color.ndim == 1 else color[valid]
+                scene[py[valid], px[valid]] = old + (pixel - old) * alpha
+
+    def lake(self, scene, t, cold):
+        beat = t * math.tau / LOOP
+        energy = np.interp(t, LIGHT_TIMES, LIGHT_ENERGY) ** 1.5
+        waves = np.sin(self.waves - beat * 12) + .46 * np.sin(self.waves * 1.33 + beat * 9)
+        shimmer = self.water * waves * (1.4 + 2.4 * energy)
+        scene[self.water_rows] += shimmer[..., None] * np.array((.70, 1, .96), dtype=np.float32)
+
+        phase = self.glint_phase
+        pulse = .5 + .5 * np.sin(phase + beat * self.glint_speed)
+        threshold = .84 - energy * (.50 + .19 * self.glint_core) - .16 * progress(energy, .69, 1)
+        warm_alpha = smooth((pulse - threshold) * 2.7) * (.31 + .42 * energy)
+        cold_alpha = smooth((pulse - (.935 - .15 * energy)) * 13) * .44 * self.winter_glint
+        alpha = (warm_alpha * (1 - cold) + cold_alpha * cold) * self.glint_water
+        x = self.glint_x + .33 * np.sin(beat * 11 + phase)
+        y = self.glint_y
+        glint = np.array((209, 247, 229)) * (1 - cold) + np.array((162, 192, 209)) * cold
+        visible = alpha > .012
+        self.points(scene, x[visible], y[visible], glint, alpha[visible])
+        wide = visible & self.two_cell_glint
+        self.points(scene, x[wide] + 1, y[wide], glint, alpha[wide] * .63)
+        return int(np.count_nonzero(alpha > .15 + .045 * cold))
+
+    def swing(self, scene, t, cold):
+        angle = .065 * math.sin(math.tau * t / 4.2)
+        sin_angle, cos_angle = math.sin(angle), math.cos(angle)
+        rope_dark = np.array((95, 82, 44))
+        rope_lit = np.array((183, 163, 102))
+        ends = []
+        for x, y in ((70, 34), (92, 38)):
+            length = 112.6 - y
+            ex, ey = x + sin_angle * length, y + cos_angle * length
+            ends.append((ex, ey))
+            rows = np.arange(y, math.ceil(ey))
+            offsets = (rows - y) * math.tan(angle)
+            opacity = np.minimum(1, (rows - y + 1) / 4) * .91
+            pattern = np.where((rows[:, None] + x) % 4 == 0, rope_dark, rope_lit)
+            self.points(scene, x + offsets, rows, pattern, opacity)
+            self.points(
+                scene, np.array((ex - .58, ex + .58)), np.array((ey - 2, ey - 1.1)),
+                rope_lit, np.array((.82, .89))
+            )
+
+        (lx, ly), (rx, ry) = ends
+        left, right = lx - 2.8, rx + 2.8
+        plank_x = np.arange(math.floor(left), math.ceil(right) + 1)
+        plank_y = np.interp(plank_x, (lx, rx), (ly, ry))
+        alpha = np.clip(np.minimum(plank_x - left + 1, right - plank_x + 1), 0, 1)
+        self.points(scene, plank_x, plank_y + 1.1, np.array((65, 52, 28)), alpha * .90)
+        self.points(scene, plank_x, plank_y + .2, np.array((154, 127, 76)), alpha * .96)
+        self.points(
+            scene, plank_x, plank_y - .6, np.array((206, 173, 107)) * (1 - cold)
+            + np.array((237, 246, 245)) * cold, alpha * .87
+        )
+        return round(math.degrees(angle), 1) + 0.0
+
+    def weather(self, scene, t, cold):
+        birth, ox, oy, target, duration, rest, wind, size, spin, colors = self.leaves
+        age = t - birth
+        active = (age >= 0) & (age < duration + rest)
+        leaves = int(active.sum())
+        if leaves:
+            age, duration = age[active], duration[active]
+            wind, size, spin = wind[active], size[active], spin[active]
+            s = np.minimum(age / duration, 1)
+            twist = math.tau * (spin + (1.45 + size) * s)
+            x = ox[active] + (wind * 14 - 4) * s + (2 + 3.1 * size) * np.sin(twist)
+            y = oy[active] + (target[active] - oy[active]) * s
+            landed = age - duration
+            floats = target[active] < 119 - np.maximum(0, x - 50) * .085
+            glide = np.maximum(0, landed) * floats
+            x += 1.6 * glide
+            alpha = smooth(age * 4.8) * smooth((rest[active] - landed) * 2.9)
+            face = np.abs(np.sin(twist * 2.3 - 1.9 * spin))
+            alpha *= np.where(landed < 0, .49 + .48 * face, .66)
+            shades = colors[active]
+            x, y = .22 * np.rint(x) + .78 * x, .22 * np.rint(y) + .78 * y
+            self.points(scene, x, y, shades, alpha)
+
+            bright = (size * face > .49) & (landed < 0)
+            self.points(scene, x[bright] + .83, y[bright] - .21, shades[bright], alpha[bright] * .54)
+            impact = floats & (landed >= 0) & (landed < .52)
+            radius = .75 + 3.6 * landed[impact]
+            ripple_alpha = .27 * (1 - landed[impact] / .52)
+            ripple = np.array((174, 215, 195))
+            for side in (-1, 1):
+                self.points(scene, x[impact] + side * radius, y[impact] + .24, ripple, ripple_alpha)
+
+        if cold > 0:
+            u, v, speed, drift, shade, size = self.snow
+            x = (COLS + 10) * u - 5 + (1.7 + 3.3 * drift) * np.sin(t * (.71 + .31 * speed) + u * 11)
+            y = ((ROWS + 8) * v + t * (5.2 + 5.7 * speed + 3.1 * size)) % (ROWS + 8) - 4
+            x, y = .25 * np.rint(x) + .75 * x, .25 * np.rint(y) + .75 * y
+            alpha = cold * (.59 + .36 * shade)
+            color = np.array((219, 234, 245))
+            self.points(scene, x, y, color, alpha)
+            nearby = size > .85
+            for dx, dy, strength in ((.85, .0, .68), (.05, .86, .57), (.84, .84, .39)):
+                self.points(scene, x[nearby] + dx, y[nearby] + dy, color, alpha[nearby] * strength)
+            flakes = int(np.count_nonzero((y >= 0) & (y < ROWS) & (x >= 0) & (x < COLS) & (alpha > .32)))
+        else:
+            flakes = 0
+        return leaves, flakes
+
+    def frame(self, t):
+        t %= LOOP
+        scene = self.background(t)
+        cold = progress(t, 12.82, 13.48) * (1 - progress(t, 19.78, 20.32))
+        frost = progress(t, 13.75, 15.05) * (1 - progress(t, 19.5, 20.4))
+        sparkles = self.lake(scene, t, cold)
+        angle = self.swing(scene, t, frost)
+        leaves, flakes = self.weather(scene, t, cold)
+        cells = Image.fromarray(np.clip(scene, 0, 255).astype(np.uint8))
+        image = ImageChops.multiply(cells.resize((WIDTH, HEIGHT), Image.Resampling.NEAREST), self.dots)
+        if 6.03 <= t < 13.25:
+            season = "autumn"
+        elif 13.25 <= t < 20.21:
+            season = "winter"
+        else:
+            season = "summer"
+        weather = f"flakes {flakes:2d}" if season == "winter" else f"leaves {leaves:2d}"
+        status = f"{season:6s}   sparkles {sparkles:3d}   {weather}   swing {angle:+.1f}°"
+        return image, status
+
+
+class Window:
+    def __init__(self, root, lake, benchmark, benchmark_log):
+        self.root, self.lake = root, lake
+        self.benchmark = benchmark
+        self.benchmark_log = benchmark_log
+        self.start = time.perf_counter()
+        self.deadline = self.start
+        self.frames = 0
+        self.fullscreen = self.muted = False
+        self.viewport = None
+        self.photo = None
+
+        root.title("Lakeside")
+        root.configure(background="#080e0b")
+        initial_height = min(HEIGHT, root.winfo_screenheight() - 90)
+        root.geometry(f"{round(initial_height * WIDTH / HEIGHT)}x{initial_height}")
+        root.minsize(175, 210)
+        self.canvas = tk.Canvas(root, background="#080e0b", highlightthickness=0)
+        self.canvas.pack(fill=tk.BOTH, expand=True)
+        self.picture = self.canvas.create_image(0, 0, anchor=tk.NW)
+        self.clock = self.label("ne")
+        self.credit = self.label("nw")
+        self.stats = self.label("nw")
+        root.bind("<Escape>", self.escape)
+        root.bind("<F11>", self.toggle_fullscreen)
+        root.bind("<m>", self.toggle_sound)
+        root.protocol("WM_DELETE_WINDOW", root.destroy)
+        if not benchmark:
+            self.play_sound()
+        self.draw()
+
+    def label(self, anchor):
+        shadow = self.canvas.create_text(0, 0, anchor=anchor, fill="#081008")
+        text = self.canvas.create_text(0, 0, anchor=anchor, fill="#f0f1d6")
+        return shadow, text
+
+    def place_label(self, label, x, y, font):
+        x += self.left
+        y += self.top
+        shadow, foreground = label
+        self.canvas.coords(shadow, x + 1, y + 1)
+        self.canvas.coords(foreground, x, y)
+        for item in label:
+            self.canvas.itemconfigure(item, font=font)
+
+    def label_text(self, label, text):
+        for item in label:
+            self.canvas.itemconfigure(item, text=text)
+
+    def play_sound(self):
+        try:
+            winsound.PlaySound(
+                str(ASSETS / "lake.wav"),
+                winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP | winsound.SND_NODEFAULT,
+            )
+        except RuntimeError:
+            self.muted = True
+
+    def toggle_sound(self, _event):
+        self.muted = not self.muted
+        if self.muted:
+            winsound.PlaySound(None, 0)
+        else:
+            self.play_sound()
+
+    def toggle_fullscreen(self, _event=None):
+        self.fullscreen = not self.fullscreen
+        self.root.attributes("-fullscreen", self.fullscreen)
+
+    def escape(self, _event):
+        if self.fullscreen:
+            self.toggle_fullscreen()
+        else:
+            self.root.destroy()
+
+    def draw(self):
+        begin = time.perf_counter()
+        elapsed = begin - self.start
+        t = elapsed % LOOP
+        image, status = self.lake.frame(t)
+        area_width, area_height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        scale = min(area_width / WIDTH, area_height / HEIGHT)
+        size = max(1, round(WIDTH * scale)), max(1, round(HEIGHT * scale))
+        if size != (WIDTH, HEIGHT):
+            image = image.resize(size, Image.Resampling.BILINEAR)
+        if self.viewport != (area_width, area_height):
+            self.viewport = area_width, area_height
+            self.left, self.top = (area_width - size[0]) // 2, (area_height - size[1]) // 2
+            self.photo = ImageTk.PhotoImage(image, master=self.root)
+            self.canvas.itemconfigure(self.picture, image=self.photo)
+            self.canvas.coords(self.picture, self.left, self.top)
+            font = ("Consolas", -max(7, round(11 * scale)))
+            self.place_label(self.clock, 565 * scale, 9 * scale, font)
+            self.place_label(self.credit, 12 * scale, 644 * scale, font)
+            self.place_label(self.stats, 12 * scale, 664 * scale, font)
+            self.label_text(self.credit, "@dwcminh.ascii")
+        else:
+            self.photo.paste(image)
+        self.label_text(self.clock, f"• t {t:05.2f}s")
+        self.label_text(self.stats, status)
+
+        self.frames += 1
+        if self.benchmark and elapsed >= self.benchmark:
+            result = f"{(self.frames - 1) / elapsed:.2f} FPS ({self.frames} frames, {elapsed:.2f} s)"
+            if self.benchmark_log:
+                self.benchmark_log.write_text(result + "\n", encoding="utf-8")
+            else:
+                print(result)
+            self.root.destroy()
+            return
+        self.deadline += 1 / FPS
+        now = time.perf_counter()
+        if self.deadline < now - 1 / FPS:
+            self.deadline += math.floor((now - self.deadline) * FPS) / FPS
+        self.root.after(max(1, round((self.deadline - now) * 1000)), self.draw)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--benchmark", type=float, default=0)
+    parser.add_argument("--benchmark-log", type=Path)
+    parser.add_argument("--snapshot", nargs=2, metavar=("TIME", "PNG"))
+    args = parser.parse_args()
+    lake = Lake()
+    if args.snapshot:
+        t, path = args.snapshot
+        lake.frame(float(t))[0].save(path)
+        return
+
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    timer = ctypes.windll.winmm
+    timer.timeBeginPeriod(1)
+    try:
+        root = tk.Tk()
+        Window(root, lake, args.benchmark, args.benchmark_log)
+        root.mainloop()
+    finally:
+        if not args.benchmark:
+            winsound.PlaySound(None, 0)
+        timer.timeEndPeriod(1)
+
+
+if __name__ == "__main__":
+    main()
