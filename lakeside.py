@@ -6,6 +6,7 @@ import tkinter as tk
 import winsound
 from bisect import bisect_right
 from pathlib import Path
+from tkinter import messagebox
 
 import numpy as np
 from PIL import Image, ImageChops, ImageTk
@@ -16,6 +17,12 @@ WIDTH, HEIGHT = 576, 692
 COLS, ROWS = 135, 162
 FPS = 60
 LOOP = 21.0
+CREDIT = "@Nhatnam1712"
+SCENES = {
+    "lake": "Hồ qua ba mùa",
+    "room": "Phòng đêm Giáng sinh",
+    "santa": "Xe trượt tuyết đêm Noel",
+}
 LIGHT_TIMES = (0, 1.5, 3.5, 5.4, 6.3, 8, 9.4, 10.5, 11.6, 12.8, 13.4, 14.2,
                16.8, 18.2, 19.3, 19.8, 20.3, 20.7, LOOP)
 LIGHT_ENERGY = (.54, .68, .73, 1, .87, .54, .34, .39, .60, .48, .24, .05,
@@ -33,6 +40,11 @@ def progress(t, start, end):
 
 
 class Lake:
+    duration = LOOP
+    credit_y, stats_y = 644, 664
+    hud_color = "#f0f1d6"
+    clock_color = hud_color
+
     def __init__(self):
         with np.load(ASSETS / "seasonal-light.npz") as atlas:
             self.times = atlas["times"].tolist()
@@ -233,9 +245,66 @@ class Lake:
         return image, status
 
 
+class ChristmasScene:
+    source_fps = 30
+    hud_times = (0.1, 2.7, 5.4, 8.7, 12.1, 16.5, 19.1, 19.9)
+    room_flame = (.96, .92, .83, .90, .94, .89, 1.02, .76)
+    room_flakes = (88, 87, 93, 86, 94, 82, 91, 91)
+    santa_altitude = (1217, 1482, 1395, 998, 976, 1472, 1421, 1335)
+    santa_sparkles = (0, 0, 83, 128, 472, 111, 263, 251)
+    santa_dots = (3045, 4704, 5488, 5654, 5829, 5548, 4377, 3582)
+    gift_times = (7.45, 8.31, 9.32, 10.25, 11.16)
+
+    def __init__(self, key):
+        self.key = key
+        with np.load(ASSETS / f"{key}.npz") as layers:
+            self.background = layers["background"]
+            self.pixels = layers["pixels"]
+            self.colors = np.ascontiguousarray(layers["colors"].transpose(2, 0, 1))
+        self.duration = len(self.colors) / self.source_fps
+        if key == "room":
+            self.credit_y, self.stats_y = 644, 664
+            self.hud_color = "#f3e4ce"
+            self.clock_color = "#f8f1e4"
+        else:
+            self.credit_y, self.stats_y = 629, 649
+            self.hud_color = "#adb0bb"
+            self.clock_color = "#f2c676"
+
+    def frame(self, t):
+        t %= self.duration
+        position = t * self.source_fps
+        index = int(position) % len(self.colors)
+        weight = min(255, round((position % 1) * 256))
+        following = (index + 1) % len(self.colors)
+        # Blend the moving texture separately from the stationary parts of the scene.
+        mix = np.multiply(self.colors[index], 256 - weight, dtype=np.uint16)
+        mix += np.multiply(self.colors[following], weight, dtype=np.uint16)
+        pixels = self.background.copy()
+        pixels.reshape(-1, 3)[self.pixels] = (mix + 32) >> 6
+        picture = Image.fromarray(pixels).resize((WIDTH, HEIGHT), Image.Resampling.BICUBIC)
+
+        if self.key == "room":
+            flame = np.interp(t, self.hud_times, self.room_flame)
+            flakes = round(np.interp(t, self.hud_times, self.room_flakes))
+            status = f"lights 92      flame {flame:.2f}      flakes {flakes:2d}"
+        else:
+            altitude = round(np.interp(t, self.hud_times, self.santa_altitude))
+            sparkles = round(np.interp(t, self.hud_times, self.santa_sparkles))
+            dots = round(np.interp(t, self.hud_times, self.santa_dots))
+            presents = bisect_right(self.gift_times, t)
+            status = f"altitude {altitude:,} m    presents {presents}    sparkles {sparkles}\ndots {dots:,}"
+        return picture, status
+
+
+def load_scene(key):
+    return Lake() if key == "lake" else ChristmasScene(key)
+
+
 class Window:
-    def __init__(self, root, lake, benchmark, benchmark_log):
-        self.root, self.lake = root, lake
+    def __init__(self, root, scene, key, benchmark=0, benchmark_log=None, back=None):
+        self.root, self.scene = root, scene
+        self.key, self.back = key, back
         self.benchmark = benchmark
         self.benchmark_log = benchmark_log
         self.start = time.perf_counter()
@@ -244,8 +313,9 @@ class Window:
         self.fullscreen = self.muted = False
         self.viewport = None
         self.photo = None
+        self.timer = None
 
-        root.title("Lakeside")
+        root.title(f"Lakeside | {SCENES[key]}")
         root.configure(background="#080e0b")
         initial_height = min(HEIGHT, root.winfo_screenheight() - 90)
         root.geometry(f"{round(initial_height * WIDTH / HEIGHT)}x{initial_height}")
@@ -253,20 +323,21 @@ class Window:
         self.canvas = tk.Canvas(root, background="#080e0b", highlightthickness=0)
         self.canvas.pack(fill=tk.BOTH, expand=True)
         self.picture = self.canvas.create_image(0, 0, anchor=tk.NW)
-        self.clock = self.label("ne")
+        self.clock = self.label("ne", scene.clock_color)
         self.credit = self.label("nw")
         self.stats = self.label("nw")
-        root.bind("<Escape>", self.escape)
-        root.bind("<F11>", self.toggle_fullscreen)
-        root.bind("<m>", self.toggle_sound)
-        root.protocol("WM_DELETE_WINDOW", root.destroy)
+        self.bindings = {
+            "<Escape>": root.bind("<Escape>", self.escape),
+            "<F11>": root.bind("<F11>", self.toggle_fullscreen),
+            "<m>": root.bind("<m>", self.toggle_sound),
+        }
         if not benchmark:
             self.play_sound()
         self.draw()
 
-    def label(self, anchor):
+    def label(self, anchor, color=None):
         shadow = self.canvas.create_text(0, 0, anchor=anchor, fill="#081008")
-        text = self.canvas.create_text(0, 0, anchor=anchor, fill="#f0f1d6")
+        text = self.canvas.create_text(0, 0, anchor=anchor, fill=color or self.scene.hud_color)
         return shadow, text
 
     def place_label(self, label, x, y, font):
@@ -285,7 +356,7 @@ class Window:
     def play_sound(self):
         try:
             winsound.PlaySound(
-                str(ASSETS / "lake.wav"),
+                str(ASSETS / f"{self.key}.wav"),
                 winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP | winsound.SND_NODEFAULT,
             )
         except RuntimeError:
@@ -303,16 +374,25 @@ class Window:
         self.root.attributes("-fullscreen", self.fullscreen)
 
     def escape(self, _event):
-        if self.fullscreen:
-            self.toggle_fullscreen()
+        if self.back:
+            self.back()
         else:
             self.root.destroy()
+
+    def stop(self):
+        if self.timer is not None:
+            self.root.after_cancel(self.timer)
+        self.canvas.destroy()
+        self.root.attributes("-fullscreen", False)
+        for key, binding in self.bindings.items():
+            self.root.unbind(key, binding)
+        winsound.PlaySound(None, 0)
 
     def draw(self):
         begin = time.perf_counter()
         elapsed = begin - self.start
-        t = elapsed % LOOP
-        image, status = self.lake.frame(t)
+        t = elapsed % self.scene.duration
+        image, status = self.scene.frame(t)
         area_width, area_height = self.canvas.winfo_width(), self.canvas.winfo_height()
         scale = min(area_width / WIDTH, area_height / HEIGHT)
         size = max(1, round(WIDTH * scale)), max(1, round(HEIGHT * scale))
@@ -326,9 +406,9 @@ class Window:
             self.canvas.coords(self.picture, self.left, self.top)
             font = ("Consolas", -max(7, round(11 * scale)))
             self.place_label(self.clock, 565 * scale, 9 * scale, font)
-            self.place_label(self.credit, 12 * scale, 644 * scale, font)
-            self.place_label(self.stats, 12 * scale, 664 * scale, font)
-            self.label_text(self.credit, "@dwcminh.ascii")
+            self.place_label(self.credit, 12 * scale, self.scene.credit_y * scale, font)
+            self.place_label(self.stats, 12 * scale, self.scene.stats_y * scale, font)
+            self.label_text(self.credit, CREDIT)
         else:
             self.photo.paste(image)
         self.label_text(self.clock, f"• t {t:05.2f}s")
@@ -347,7 +427,66 @@ class Window:
         now = time.perf_counter()
         if self.deadline < now - 1 / FPS:
             self.deadline += math.floor((now - self.deadline) * FPS) / FPS
-        self.root.after(max(1, round((self.deadline - now) * 1000)), self.draw)
+        self.timer = self.root.after(max(1, round((self.deadline - now) * 1000)), self.draw)
+
+
+class Launcher:
+    def __init__(self, root):
+        self.root = root
+        self.window = None
+        with Image.open(ASSETS / "menu.png") as thumbnails:
+            width, height = thumbnails.size
+            card_height = height // len(SCENES)
+            self.previews = {
+                key: ImageTk.PhotoImage(thumbnails.crop(
+                    (0, row * card_height, width, (row + 1) * card_height)
+                ), master=root)
+                for row, key in enumerate(SCENES)
+            }
+        self.show()
+
+    def show(self):
+        if self.window:
+            self.window.stop()
+            self.window = None
+        root = self.root
+        bg, fg = "#111713", "#f6eddb"
+        root.title("Lakeside")
+        root.configure(background=bg)
+        root.minsize(420, 438)
+        root.geometry("464x464")
+        self.escape_binding = root.bind("<Escape>", lambda _event: root.destroy())
+        self.menu = tk.Frame(root, bg=bg, padx=24, pady=18)
+        self.menu.pack(fill=tk.BOTH, expand=True)
+        tk.Label(self.menu, text="Lakeside", bg=bg, fg=fg, font=("Georgia", 25, "bold")).pack(anchor="w")
+        tk.Label(self.menu, text="Chọn cảnh", bg=bg, fg="#b9c5b5", font=("Segoe UI", 11)).pack(anchor="w", pady=(2, 12))
+        for key, title in SCENES.items():
+            button = tk.Button(
+                self.menu, text="   " + title, image=self.previews[key], compound=tk.LEFT,
+                command=lambda key=key: self.select(key),
+                anchor="w", bg="#232e27", fg=fg, activebackground="#364b3b",
+                activeforeground=fg, font=("Segoe UI", 11, "bold"), relief=tk.FLAT,
+                highlightcolor="#e6be7b", highlightbackground=bg, highlightthickness=2,
+                padx=8, pady=5, cursor="hand2",
+            )
+            button.pack(fill=tk.X, pady=(0, 6))
+            button.bind("<Return>", lambda _event, button=button: button.invoke())
+        tk.Label(self.menu, text=f"{CREDIT}  ·  Esc để đổi cảnh", bg=bg,
+                 fg="#b9c5b5", font=("Segoe UI", 9)).pack(anchor="w", pady=(10, 0))
+
+    def select(self, key):
+        self.root.configure(cursor="watch")
+        self.root.update_idletasks()
+        try:
+            scene = load_scene(key)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Lakeside", f"Không mở được cảnh.\n{error}", parent=self.root)
+            return
+        finally:
+            self.root.configure(cursor="")
+        self.root.unbind("<Escape>", self.escape_binding)
+        self.menu.destroy()
+        self.window = Window(self.root, scene, key, back=self.show)
 
 
 def main():
@@ -355,11 +494,12 @@ def main():
     parser.add_argument("--benchmark", type=float, default=0)
     parser.add_argument("--benchmark-log", type=Path)
     parser.add_argument("--snapshot", nargs=2, metavar=("TIME", "PNG"))
+    parser.add_argument("--scene", choices=SCENES)
     args = parser.parse_args()
-    lake = Lake()
+    key = args.scene or "lake"
     if args.snapshot:
         t, path = args.snapshot
-        lake.frame(float(t))[0].save(path)
+        load_scene(key).frame(float(t))[0].save(path)
         return
 
     ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -367,7 +507,10 @@ def main():
     timer.timeBeginPeriod(1)
     try:
         root = tk.Tk()
-        Window(root, lake, args.benchmark, args.benchmark_log)
+        if args.benchmark or args.scene:
+            Window(root, load_scene(key), key, args.benchmark, args.benchmark_log)
+        else:
+            Launcher(root)
         root.mainloop()
     finally:
         if not args.benchmark:
